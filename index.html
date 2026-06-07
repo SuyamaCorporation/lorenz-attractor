@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ローレンツ・アトラクタ シミュレータ</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { font-family: -apple-system, "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif; }
+  canvas { background: #0b1020; display: block; width: 100%; height: auto; border-radius: 8px; }
+  input[type="range"] { width: 100%; }
+  .num { font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body class="bg-slate-100 text-slate-900 min-h-screen">
+<main class="max-w-6xl mx-auto p-4">
+  <header class="mb-4">
+    <h1 class="text-2xl font-bold">ローレンツ・アトラクタ シミュレータ</h1>
+    <p class="text-sm text-slate-600">dx/dt=σ(y-x), dy/dt=x(ρ-z)-y, dz/dt=xy-βz を RK4 法でリアルタイム計算・3D 投影表示。残像 5000 点。</p>
+  </header>
+
+  <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+    <section class="lg:col-span-2 bg-white p-3 rounded shadow">
+      <canvas id="cv" width="600" height="600" aria-label="ローレンツ・アトラクタ描画キャンバス"></canvas>
+      <div class="flex flex-wrap gap-2 mt-3">
+        <button id="btnRun" class="px-3 py-2 bg-indigo-600 text-white rounded hover:bg-indigo-700">開始/一時停止</button>
+        <button id="btnReset" class="px-3 py-2 bg-slate-200 rounded hover:bg-slate-300">リセット</button>
+        <button id="btnRotate" class="px-3 py-2 bg-sky-600 text-white rounded hover:bg-sky-700">自動回転 切替</button>
+        <button id="btnPng" class="px-3 py-2 bg-emerald-600 text-white rounded hover:bg-emerald-700">PNG 書出</button>
+      </div>
+      <div class="mt-2 text-sm text-slate-700 num">
+        t: <span id="tLabel">0.000</span> s ／ 軌跡点数: <span id="nLabel">0</span> ／ 状態(x,y,z): <span id="stateLabel">-</span>
+      </div>
+    </section>
+
+    <aside class="bg-white p-3 rounded shadow space-y-3 text-sm">
+      <div>
+        <label class="font-semibold" for="preset">プリセット</label>
+        <select id="preset" class="mt-1 w-full border rounded p-2" aria-label="プリセット選択">
+          <option value="classic">古典 (σ=10, ρ=28, β=8/3)</option>
+          <option value="edge">カオス境界 (σ=10, ρ=24, β=8/3)</option>
+          <option value="period">周期軌道 (σ=10, ρ=99, β=8/3)</option>
+          <option value="osc">振動 (σ=10, ρ=15, β=8/3)</option>
+        </select>
+      </div>
+
+      <label>σ シグマ: <span id="sigV" class="num">10.0</span><input id="sig" type="range" min="0.5" max="20" step="0.01" value="10" aria-label="σ シグマ" /></label>
+      <label>ρ ロー: <span id="rhoV" class="num">28.0</span><input id="rho" type="range" min="0.5" max="120" step="0.01" value="28" aria-label="ρ ロー" /></label>
+      <label>β ベータ: <span id="betV" class="num">2.667</span><input id="bet" type="range" min="0.1" max="8" step="0.001" value="2.6667" aria-label="β ベータ" /></label>
+
+      <div>
+        <label class="font-semibold" for="speed">シミュ速度: <span id="speedV" class="num">1.0</span></label>
+        <input id="speed" type="range" min="0.1" max="3" step="0.01" value="1.0" aria-label="シミュ速度" />
+      </div>
+
+      <div>
+        <label class="font-semibold" for="trail">残像点数: <span id="trailV" class="num">5000</span></label>
+        <input id="trail" type="range" min="500" max="10000" step="100" value="5000" aria-label="残像点数" />
+      </div>
+
+      <div>
+        <label class="font-semibold" for="hue">色相 (0-360): <span id="hueV" class="num">180</span></label>
+        <input id="hue" type="range" min="0" max="360" step="1" value="180" aria-label="色相" />
+      </div>
+
+      <p class="text-xs text-slate-500">操作: マウスドラッグで手動回転 / スライダで σ/ρ/β 調整 / プリセットで切替。</p>
+    </aside>
+  </div>
+</main>
+
+<script>
+"use strict";
+
+const PRESETS = {
+  classic: { sig: 10, rho: 28, bet: 8/3 },
+  edge:    { sig: 10, rho: 24, bet: 8/3 },
+  period:  { sig: 10, rho: 99, bet: 8/3 },
+  osc:     { sig: 10, rho: 15, bet: 8/3 }
+};
+
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+let running = true;
+let autoRotate = true;
+let rx = 0.3, ry = 0.6;
+let dragging = false, lastMx = 0, lastMy = 0;
+
+let state = [1.0, 1.0, 1.0];
+let trail = [];
+let t = 0;
+
+function readP() {
+  return {
+    sig: +document.getElementById("sig").value,
+    rho: +document.getElementById("rho").value,
+    bet: +document.getElementById("bet").value,
+    speed: +document.getElementById("speed").value,
+    trailMax: +document.getElementById("trail").value,
+    hue: +document.getElementById("hue").value
+  };
+}
+
+function setP(o) {
+  if (o.sig !== undefined) { document.getElementById("sig").value = o.sig; }
+  if (o.rho !== undefined) { document.getElementById("rho").value = o.rho; }
+  if (o.bet !== undefined) { document.getElementById("bet").value = o.bet; }
+  updateLabels();
+}
+
+function updateLabels() {
+  document.getElementById("sigV").textContent = (+document.getElementById("sig").value).toFixed(2);
+  document.getElementById("rhoV").textContent = (+document.getElementById("rho").value).toFixed(2);
+  document.getElementById("betV").textContent = (+document.getElementById("bet").value).toFixed(3);
+  document.getElementById("speedV").textContent = (+document.getElementById("speed").value).toFixed(2);
+  document.getElementById("trailV").textContent = document.getElementById("trail").value;
+  document.getElementById("hueV").textContent = document.getElementById("hue").value;
+}
+
+function deriv(s, p) {
+  return [
+    p.sig * (s[1] - s[0]),
+    s[0] * (p.rho - s[2]) - s[1],
+    s[0] * s[1] - p.bet * s[2]
+  ];
+}
+
+function rk4Step(s, dt, p) {
+  const k1 = deriv(s, p);
+  const s2 = [s[0] + dt/2 * k1[0], s[1] + dt/2 * k1[1], s[2] + dt/2 * k1[2]];
+  const k2 = deriv(s2, p);
+  const s3 = [s[0] + dt/2 * k2[0], s[1] + dt/2 * k2[1], s[2] + dt/2 * k2[2]];
+  const k3 = deriv(s3, p);
+  const s4 = [s[0] + dt * k3[0], s[1] + dt * k3[1], s[2] + dt * k3[2]];
+  const k4 = deriv(s4, p);
+  return [
+    s[0] + dt/6 * (k1[0] + 2*k2[0] + 2*k3[0] + k4[0]),
+    s[1] + dt/6 * (k1[1] + 2*k2[1] + 2*k3[1] + k4[1]),
+    s[2] + dt/6 * (k1[2] + 2*k2[2] + 2*k3[2] + k4[2])
+  ];
+}
+
+function project(x, y, z) {
+  // shift z so attractor centers ~(0, 0, ~25)
+  const zc = z - 25;
+  const cosY = Math.cos(ry), sinY = Math.sin(ry);
+  let x1 = x * cosY + zc * sinY;
+  let z1 = -x * sinY + zc * cosY;
+  const cosX = Math.cos(rx), sinX = Math.sin(rx);
+  let y1 = y * cosX - z1 * sinX;
+  let z2 = y * sinX + z1 * cosX;
+  const W = cv.width, H = cv.height;
+  const scale = Math.min(W, H) * 0.014;
+  const d = 80;
+  const f = d / (d + z2);
+  return [W/2 + x1 * scale * f * 9, H/2 - y1 * scale * f * 9, z2];
+}
+
+function draw(p) {
+  // gentle fade to clear (residual look)
+  ctx.fillStyle = "rgba(11, 16, 32, 0.18)";
+  ctx.fillRect(0, 0, cv.width, cv.height);
+
+  // draw axes lightly
+  const axes = [
+    [[-25,0,0],[25,0,0],"#ef444466"],
+    [[0,-25,0],[0,25,0],"#22c55e66"],
+    [[0,0,0],[0,0,50],"#3b82f666"]
+  ];
+  ctx.lineWidth = 0.8;
+  for (const [s,e,col] of axes) {
+    const [sx,sy] = project(s[0],s[1],s[2]);
+    const [ex,ey] = project(e[0],e[1],e[2]);
+    ctx.strokeStyle = col;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(ex, ey);
+    ctx.stroke();
+  }
+
+  ctx.lineWidth = 1.2;
+  const n = trail.length;
+  for (let i = 1; i < n; i++) {
+    const a = trail[i-1];
+    const b = trail[i];
+    const [ax, ay] = project(a[0], a[1], a[2]);
+    const [bx, by] = project(b[0], b[1], b[2]);
+    const fade = i / n;
+    const hue = (p.hue + fade * 120) % 360;
+    ctx.strokeStyle = `hsla(${hue.toFixed(0)}, 85%, ${(50 + fade * 25).toFixed(0)}%, ${(0.15 + fade * 0.75).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(bx, by);
+    ctx.stroke();
+  }
+
+  // current point
+  if (trail.length) {
+    const last = trail[trail.length - 1];
+    const [px, py] = project(last[0], last[1], last[2]);
+    ctx.fillStyle = "#fde68a";
+    ctx.beginPath();
+    ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+let lastTime = performance.now();
+function loop(now) {
+  const realDt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+
+  const p = readP();
+  if (running) {
+    const dt = 0.005;
+    const steps = Math.max(1, Math.floor(realDt / dt * p.speed));
+    for (let i = 0; i < steps; i++) {
+      state = rk4Step(state, dt, p);
+      t += dt;
+      trail.push([state[0], state[1], state[2]]);
+      if (trail.length > p.trailMax) trail.shift();
+    }
+  }
+  if (autoRotate) {
+    ry += realDt * 0.25;
+  }
+  draw(p);
+
+  document.getElementById("tLabel").textContent = t.toFixed(3);
+  document.getElementById("nLabel").textContent = trail.length;
+  document.getElementById("stateLabel").textContent =
+    state[0].toFixed(2) + ", " + state[1].toFixed(2) + ", " + state[2].toFixed(2);
+
+  requestAnimationFrame(loop);
+}
+
+document.getElementById("btnRun").addEventListener("click", () => { running = !running; });
+document.getElementById("btnReset").addEventListener("click", () => {
+  state = [1.0, 1.0, 1.0];
+  trail = [];
+  t = 0;
+  ctx.fillStyle = "#0b1020";
+  ctx.fillRect(0, 0, cv.width, cv.height);
+});
+document.getElementById("btnRotate").addEventListener("click", () => { autoRotate = !autoRotate; });
+document.getElementById("btnPng").addEventListener("click", () => {
+  const a = document.createElement("a");
+  a.download = "lorenz.png";
+  a.href = cv.toDataURL("image/png");
+  a.click();
+});
+
+document.getElementById("preset").addEventListener("change", (e) => {
+  const p = PRESETS[e.target.value];
+  if (p) {
+    setP(p);
+    state = [1.0, 1.0, 1.0];
+    trail = [];
+    t = 0;
+  }
+});
+
+["sig","rho","bet","speed","trail","hue"].forEach(id => {
+  const el = document.getElementById(id);
+  el.addEventListener("input", updateLabels);
+  el.addEventListener("keydown", (e) => {
+    const step = parseFloat(el.step) || 1;
+    if (e.key === "ArrowUp") { el.value = Math.min(+el.max, +el.value + step); updateLabels(); e.preventDefault(); }
+    if (e.key === "ArrowDown") { el.value = Math.max(+el.min, +el.value - step); updateLabels(); e.preventDefault(); }
+  });
+});
+
+// drag rotate
+cv.addEventListener("mousedown", (e) => {
+  dragging = true;
+  lastMx = e.clientX;
+  lastMy = e.clientY;
+});
+window.addEventListener("mouseup", () => { dragging = false; });
+window.addEventListener("mousemove", (e) => {
+  if (!dragging) return;
+  const dx = e.clientX - lastMx;
+  const dy = e.clientY - lastMy;
+  ry += dx * 0.01;
+  rx += dy * 0.01;
+  lastMx = e.clientX;
+  lastMy = e.clientY;
+});
+
+cv.addEventListener("touchstart", (e) => {
+  if (e.touches.length === 1) {
+    dragging = true;
+    lastMx = e.touches[0].clientX;
+    lastMy = e.touches[0].clientY;
+  }
+}, { passive: true });
+cv.addEventListener("touchmove", (e) => {
+  if (!dragging || e.touches.length === 0) return;
+  const dx = e.touches[0].clientX - lastMx;
+  const dy = e.touches[0].clientY - lastMy;
+  ry += dx * 0.01;
+  rx += dy * 0.01;
+  lastMx = e.touches[0].clientX;
+  lastMy = e.touches[0].clientY;
+}, { passive: true });
+cv.addEventListener("touchend", () => { dragging = false; });
+
+updateLabels();
+ctx.fillStyle = "#0b1020";
+ctx.fillRect(0, 0, cv.width, cv.height);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
